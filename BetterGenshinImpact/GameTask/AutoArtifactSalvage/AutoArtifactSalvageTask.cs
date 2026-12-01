@@ -242,25 +242,26 @@ public class AutoArtifactSalvageTask : ISoloTask
             return;
         }
 
-        // 快速选择
-        using var ra3 = CaptureToRectArea();
-        var ocrList = ra3.FindMulti(RecognitionObject.Ocr(ra3.ToRect().CutLeftBottom(0.25, 0.1)));
-        bool quickSelectBtnFound = false;
-        foreach (var ocr in ocrList)
+        // 快速选择（按钮出现可能较慢，重试识别，最多 10 次）
+        var quickSelectBtnFound = await NewRetry.WaitForAction(() =>
         {
-            if (Regex.IsMatch(ocr.Text, quickSelectLocalizedString))
+            using var ra3 = CaptureToRectArea();
+            var quickSelectBtn = ra3.FindMulti(RecognitionObject.Ocr(ra3.ToRect().CutLeftBottom(0.25, 0.1)))
+                .FirstOrDefault(ocr => Regex.IsMatch(ocr.Text, quickSelectLocalizedString));
+            if (quickSelectBtn == null)
             {
-                quickSelectBtnFound = true;
-                ocr.Click();
-                await Delay(500, ct);
-                break;
+                return false;
             }
-        }
+
+            quickSelectBtn.Click();
+            return true;
+        }, ct, retryTimes: 10, delayMs: 500);
         if (!quickSelectBtnFound)
         {
-            logger.LogError("没有找到可匹配{regex}的按钮，终止分解", quickSelectLocalizedString);
+            logger.LogError("重试10次后仍没有找到可匹配{regex}的按钮，终止分解", quickSelectLocalizedString);
             return;
         }
+        await Delay(500, ct);
 
         // 确认选择
         // 5.5 变成反选
