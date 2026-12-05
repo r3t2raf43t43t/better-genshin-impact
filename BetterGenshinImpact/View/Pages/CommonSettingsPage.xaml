@@ -93,7 +93,7 @@
                               Width="200"
                               Margin="0,0,36,0"
                               DisplayMemberPath="Value"
-                              ItemsSource="{Binding LanguageDict}"
+                              ItemsSource="{Binding GameLanguageDict}"
                               SelectedItem="{Binding Config.OtherConfig.GameCultureInfoName, Converter={StaticResource CultureInfoNameToKVPConverter}, Mode=TwoWay}"
                               SelectedValuePath="Key">
                         <b:Interaction.Triggers>
@@ -1296,6 +1296,87 @@
             </ui:CardControl.Header>
         </ui:CardControl>
 
+        <!--  小地图视角识别设置  -->
+        <ui:CardExpander Margin="0,0,0,12"
+                         ContentPadding="0"
+                         Icon="{ui:SymbolIcon Camera24}">
+            <ui:CardExpander.Header>
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ui:TextBlock Grid.Row="0"
+                                  Grid.Column="0"
+                                  FontTypography="Body"
+                                  Text="{i18n:T 小地图视角识别设置}"
+                                  TextWrapping="Wrap" />
+                    <ui:TextBlock Grid.Row="1"
+                                  Grid.Column="0"
+                                  Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
+                                  Text="{i18n:T 配置小地图视角朝向识别算法及低置信度回退策略，实时生效}"
+                                  TextWrapping="Wrap" />
+                </Grid>
+            </ui:CardExpander.Header>
+            <StackPanel>
+                <Grid Margin="16">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ui:TextBlock Grid.Row="0"
+                                  Grid.Column="0"
+                                  FontTypography="Body"
+                                  Text="{i18n:T 使用新版物理边界算法}"
+                                  TextWrapping="Wrap" />
+                    <ui:TextBlock Grid.Row="1"
+                                  Grid.Column="0"
+                                  Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
+                                  Text="{i18n:T 默认关闭（原版直方图算法）；开启后使用无极坐标物理残差与切向纯度算法，解决雪地及亮白建筑区视角乱跳}"
+                                  TextWrapping="Wrap" />
+                    <ui:ToggleSwitch Grid.Row="0"
+                                     Grid.RowSpan="2"
+                                     Grid.Column="1"
+                                     Margin="0,0,36,0"
+                                     IsChecked="{Binding Config.PathingConditionConfig.UseNewCameraOrientation, Mode=TwoWay}" />
+                </Grid>
+                <Border Height="1" Background="{ui:ThemeResource ControlStrokeColorDefaultBrush}" />
+                <Grid Margin="16">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ui:TextBlock Grid.Row="0"
+                                  Grid.Column="0"
+                                  FontTypography="Body"
+                                  Text="{i18n:T 低置信度时启用灰度算法回退}"
+                                  TextWrapping="Wrap" />
+                    <ui:TextBlock Grid.Row="1"
+                                  Grid.Column="0"
+                                  Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
+                                  Text="{i18n:T 置信度低于 0.2 时自动回退到灰度极坐标算法；关闭则始终直接使用主算法结果}"
+                                  TextWrapping="Wrap" />
+                    <ui:ToggleSwitch Grid.Row="0"
+                                     Grid.RowSpan="2"
+                                     Grid.Column="1"
+                                     Margin="0,0,36,0"
+                                     IsChecked="{Binding Config.PathingConditionConfig.EnableCameraOrientationGrayFallback, Mode=TwoWay}" />
+                </Grid>
+            </StackPanel>
+        </ui:CardExpander>
+
         <!--  大地图传送相关设置  -->
         <ui:CardExpander Margin="0,0,0,12" ContentPadding="0">
             <ui:CardExpander.Icon>
@@ -1400,108 +1481,28 @@
                                 HorizontalAlignment="Right"
                                 VerticalAlignment="Center"
                                 Orientation="Horizontal">
-                        <TextBox Width="120"
-                                 TextAlignment="Right"
-                                 Text="{Binding Config.TpConfig.TeleportOperationDelayMultiplier, Mode=TwoWay}" />
-                        <TextBlock Margin="6,0,0,0"
+                        <Slider Width="180"
+                                VerticalAlignment="Center"
+                                IsSnapToTickEnabled="True"
+                                Maximum="100"
+                                Minimum="2"
+                                TickFrequency="1"
+                                Value="{Binding Config.TpConfig.TeleportOperationDelayMilliseconds, Mode=TwoWay}" />
+                        <TextBlock MinWidth="48"
+                                   Margin="12,0,0,0"
                                    VerticalAlignment="Center"
                                    FontFamily="Cascadia Mono, Consolas, Courier New, monospace"
                                    FontSize="14"
-                                   Text="x" />
+                                   Text="{Binding Config.TpConfig.TeleportOperationDelayPercentage, StringFormat={}{0}%}" />
+                        <TextBlock MinWidth="58"
+                                   Margin="6,0,0,0"
+                                   VerticalAlignment="Center"
+                                   FontFamily="Cascadia Mono, Consolas, Courier New, monospace"
+                                   FontSize="14"
+                                   Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
+                                   Text="{Binding Config.TpConfig.TeleportOperationDelayMilliseconds, StringFormat={}({0} ms)}" />
                     </StackPanel>
                 </Grid>
-                <Grid Margin="16">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <ui:TextBlock Grid.Row="0" Grid.Column="0" FontTypography="Body" Text="{i18n:T 启用实验性传送}" />
-                    <ui:TextBlock Grid.Row="1" Grid.Column="0" Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
-                                  Text="{i18n:T 仅替换地图拖动、地图打开、缩放和页面状态控制，其他流程沿用原版}" TextWrapping="Wrap" />
-                    <ui:ToggleSwitch Grid.Row="0" Grid.RowSpan="2" Grid.Column="1" Margin="0,0,36,0"
-                                     IsChecked="{Binding Config.TpConfig.UseExperimentalTeleport, Mode=TwoWay}" />
-                </Grid>
-                <Grid Margin="16"
-                      Visibility="{Binding Config.TpConfig.IsExperimentalTeleportAdvancedSwitchVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <ui:TextBlock Grid.Row="0" Grid.Column="0" FontTypography="Body" Text="{i18n:T 启用实验性传送高级参数}" />
-                    <ui:TextBlock Grid.Row="1" Grid.Column="0" Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
-                                  Text="{i18n:T 关闭时由传送操作间隔倍率自动计算参数}" TextWrapping="Wrap" />
-                    <ui:TextBlock Grid.Row="2" Grid.Column="0" Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
-                                  Text="{i18n:T 仅当你了解对应参数含义时才进行调节}" TextWrapping="Wrap" />
-                    <ui:ToggleSwitch Grid.Row="0" Grid.RowSpan="3" Grid.Column="1" Margin="0,0,36,0"
-                                     IsChecked="{Binding Config.TpConfig.UseExperimentalTeleportAdvancedParameters, Mode=TwoWay}" />
-                </Grid>
-                <StackPanel Margin="16,0,52,8"
-                            Visibility="{Binding Config.TpConfig.IsExperimentalTeleportAdvancedParametersVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
-                    <TextBlock Margin="0,4,0,8" FontSize="14" FontWeight="SemiBold" Text="{i18n:T 实验性传送高级参数}" />
-                    <Grid Margin="0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="120" /></Grid.ColumnDefinitions>
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 理论拖动距离修正倍率}" />
-                        <TextBox Grid.Column="1" MinWidth="120" TextAlignment="Right"
-                                 Text="{Binding Config.TpConfig.ExperimentalTeleportDragDistanceCorrection, Mode=TwoWay}" />
-                    </Grid>
-                    <Grid Margin="0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="120" /></Grid.ColumnDefinitions>
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 单步最大输入距离（像素）}" />
-                        <TextBox Grid.Column="1" MinWidth="120" TextAlignment="Right"
-                                 Text="{Binding Config.TpConfig.ExperimentalTeleportMaxSingleStepDistancePixels, Mode=TwoWay}" />
-                    </Grid>
-                    <Grid Margin="0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="120" /></Grid.ColumnDefinitions>
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 拖动步进间隔（毫秒）}" />
-                        <TextBox Grid.Column="1" MinWidth="120" TextAlignment="Right"
-                                 Text="{Binding Config.TpConfig.ExperimentalTeleportDragStepIntervalMilliseconds, Mode=TwoWay}" />
-                    </Grid>
-                    <Grid Margin="0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="120" /></Grid.ColumnDefinitions>
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 状态识别轮询间隔（毫秒）}" />
-                        <TextBox Grid.Column="1" MinWidth="120" TextAlignment="Right"
-                                 Text="{Binding Config.TpConfig.ExperimentalTeleportStateRecognitionIntervalMilliseconds, Mode=TwoWay}" />
-                    </Grid>
-                    <Grid Margin="0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="120" /></Grid.ColumnDefinitions>
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 状态识别轮询开始前等待（毫秒）}" />
-                        <TextBox Grid.Column="1" MinWidth="120" TextAlignment="Right"
-                                 Text="{Binding Config.TpConfig.ExperimentalTeleportStateRecognitionInitialDelayMilliseconds, Mode=TwoWay}" />
-                    </Grid>
-                    <Grid Margin="0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="120" /></Grid.ColumnDefinitions>
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 状态切换等待上限（毫秒）}" />
-                        <TextBox Grid.Column="1" MinWidth="120" TextAlignment="Right"
-                                 Text="{Binding Config.TpConfig.ExperimentalTeleportStateTransitionTimeoutMilliseconds, Mode=TwoWay}" />
-                    </Grid>
-                    <Grid Margin="0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="120" /></Grid.ColumnDefinitions>
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 打开地图总超时（毫秒）}" />
-                        <TextBox Grid.Column="1" MinWidth="120" TextAlignment="Right"
-                                 Text="{Binding Config.TpConfig.ExperimentalTeleportMapOpenTimeoutMilliseconds, Mode=TwoWay}" />
-                    </Grid>
-                    <Grid Margin="0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="120" /></Grid.ColumnDefinitions>
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 打开地图补按 M 间隔（毫秒）}" />
-                        <TextBox Grid.Column="1" MinWidth="120" TextAlignment="Right"
-                                 Text="{Binding Config.TpConfig.ExperimentalTeleportMapOpenRepressIntervalMilliseconds, Mode=TwoWay}" />
-                    </Grid>
-                    <Grid Margin="0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="120" /></Grid.ColumnDefinitions>
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 按下左键后开始拖动延迟（毫秒）}" />
-                        <TextBox Grid.Column="1" MinWidth="120" TextAlignment="Right"
-                                 Text="{Binding Config.TpConfig.ExperimentalTeleportDragStartDelayMilliseconds, Mode=TwoWay}" />
-                    </Grid>
-                    <Grid Margin="0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="120" /></Grid.ColumnDefinitions>
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 拖动结束后松开左键延迟（毫秒）}" />
-                        <TextBox Grid.Column="1" MinWidth="120" TextAlignment="Right"
-                                 Text="{Binding Config.TpConfig.ExperimentalTeleportDragReleaseDelayMilliseconds, Mode=TwoWay}" />
-                    </Grid>
-                    <Grid Margin="0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                        <ui:TextBlock VerticalAlignment="Center" Text="{i18n:T 输出详细调试日志}" />
-                        <ui:ToggleSwitch Grid.Column="1" IsChecked="{Binding Config.TpConfig.ExperimentalTeleportDetailedLogs, Mode=TwoWay}" />
-                    </Grid>
-                </StackPanel>
             </StackPanel>
         </ui:CardExpander>
 
@@ -1739,43 +1740,6 @@
                                      Margin="0,0,36,0"
                                      IsChecked="{Binding Config.OtherConfig.RestoreFocusOnLostEnabled, Mode=TwoWay}" />
                 </Grid>
-                <Grid Margin="16,12,16,20">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Grid.Row="0" Grid.Column="0">
-                        <ui:TextBlock FontTypography="Body"
-                                      Text="{i18n:T 网络健康监控}"
-                                      TextWrapping="Wrap" />
-                        <ui:TextBlock Margin="0,4,12,0"
-                                      Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
-                                      Text="{i18n:T 连续探测失败后暂停任务，网络恢复并完成登录恢复后继续当前任务}"
-                                      TextWrapping="Wrap" />
-                    </StackPanel>
-                    <ui:ToggleSwitch Grid.Row="0"
-                                     Grid.Column="1"
-                                     Margin="24,0,24,0"
-                                     VerticalAlignment="Center"
-                                     IsChecked="{Binding Config.OtherConfig.NetworkHealthMonitoringEnabled, Mode=TwoWay}" />
-
-                    <StackPanel Grid.Row="1"
-                                Grid.Column="0"
-                                Grid.ColumnSpan="2"
-                                Margin="0,16,0,0"
-                                IsEnabled="{Binding Config.OtherConfig.NetworkHealthMonitoringEnabled}">
-                        <ui:TextBlock FontTypography="Body" Text="{i18n:T 测试用网页}" />
-                        <ui:TextBlock Margin="0,3,0,6"
-                                      Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
-                                      Text="{i18n:T 填写主机名或 IP 地址，用于检测网络连通性}" />
-                        <ui:TextBox Text="{Binding Config.OtherConfig.NetworkProbeTarget, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                    PlaceholderText="{i18n:T 例如 www.baidu.com}" />
-                    </StackPanel>
-                </Grid>
                 <Grid Margin="16">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -1883,72 +1847,6 @@
                               SelectedValuePath="Key"
                               DisplayMemberPath="Value"
                               SelectedValue="{Binding Config.OtherConfig.ItemIconRecognitionMode, Mode=TwoWay}" />
-                </Grid>
-                <Grid Margin="16">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <ui:TextBlock Grid.Row="0"
-                                  Grid.Column="0"
-                                  FontTypography="Body"
-                                  Text="切换队伍单次滑动距离"
-                                  TextWrapping="Wrap" />
-                    <ui:TextBlock Grid.Row="1"
-                                  Grid.Column="0"
-                                  Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
-                                  Text="切换队伍时，在队伍列表中单次滚动下移的栏数。有效值1-5，数值越大滚动越快。"
-                                  TextWrapping="Wrap" />
-                    <ui:NumberBox Grid.Row="0"
-                                  Grid.RowSpan="2"
-                                  Grid.Column="1"
-                                  MinWidth="100"
-                                  Margin="0,0,36,0"
-                                  AcceptsExpression="False"
-                                  Maximum="5"
-                                  MaxDecimalPlaces="1"
-                                  Minimum="1"
-                                  SmallChange="0.5"
-                                  SpinButtonPlacementMode="Hidden"
-                                  ValidationMode="InvalidInputOverwritten"
-                                  Value="{Binding Config.OtherConfig.SwitchPartyScrollDistance, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                </Grid>
-                <Grid Margin="16">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <ui:TextBlock Grid.Row="0"
-                                  Grid.Column="0"
-                                  FontTypography="Body"
-                                  Text="换队硬编码延迟系数"
-                                  TextWrapping="Wrap" />
-                    <ui:TextBlock Grid.Row="1"
-                                  Grid.Column="0"
-                                  Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
-                                  Text="切换队伍过程中各固定等待时间的放大系数。有效值0.2-5，数值越大节奏越慢，越小节奏越快（过小可能不稳定）。"
-                                  TextWrapping="Wrap" />
-                    <ui:NumberBox Grid.Row="0"
-                                  Grid.RowSpan="2"
-                                  Grid.Column="1"
-                                  MinWidth="100"
-                                  Margin="0,0,36,0"
-                                  AcceptsExpression="False"
-                                  Maximum="5"
-                                  MaxDecimalPlaces="2"
-                                  Minimum="0.2"
-                                  SmallChange="0.1"
-                                  SpinButtonPlacementMode="Hidden"
-                                  ValidationMode="InvalidInputOverwritten"
-                                  Value="{Binding Config.OtherConfig.SwitchPartyHardcodeDelayFactor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                 </Grid>
                 <ui:CardExpander Margin="16,0,52,12"
                                  ContentPadding="0"
