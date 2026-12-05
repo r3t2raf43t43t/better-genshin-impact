@@ -20,7 +20,6 @@ using BetterGenshinImpact.GameTask.Runtime.WebPage;
 using BetterGenshinImpact.Helpers;
 using BetterGenshinImpact.Helpers.Extensions;
 using BetterGenshinImpact.Helpers.Win32;
-using BetterGenshinImpact.Infrastructure.NetworkRecovery;
 using BetterGenshinImpact.Service;
 using BetterGenshinImpact.Service.ChildSession;
 using BetterGenshinImpact.Service.Instance;
@@ -191,6 +190,8 @@ public partial class App : Application
                 services.AddTransient<ChildSessionWindow>();
                 services.AddTransient<ChildSessionDiagnosticsWindowViewModel>();
                 services.AddTransient<ChildSessionDiagnosticsWindow>();
+                services.AddTransient<ConfigGroupPresetWindowViewModel>();
+                services.AddTransient<ConfigGroupPresetWindow>();
 
                 // Views
                 services.AddView<HomePage, HomePageViewModel>();
@@ -260,14 +261,6 @@ public partial class App : Application
                 services.AddSingleton<NotificationService>();
                 services.AddHostedService(sp => sp.GetRequiredService<NotificationService>());
                 services.AddSingleton<NotifierManager>();
-                services.AddSingleton<INetworkHealthProbe, PingNetworkHealthProbe>();
-                services.AddSingleton<INetworkPauseGate, NetworkPauseGate>();
-                services.AddSingleton<IRecoverySession, RecoverySession>();
-                services.AddSingleton<IPauseCoordinator, PauseCoordinator>();
-                services.AddSingleton<ILoginAdapter, GenshinLoginAdapter>();
-                services.AddSingleton<ILoginRecoveryStateMachine, LoginRecoveryStateMachine>();
-                services.AddSingleton<INetworkHealthMonitor, NetworkHealthMonitor>();
-                services.AddHostedService<NetworkHealthMonitorHostedService>();
                 services.AddSingleton<IScriptService, ScriptService>();
                 services.AddSingleton<ConfigGroupPresetService>();
                 services.AddSingleton<IMusicScoreParser, MusicScoreParser>();
@@ -419,16 +412,6 @@ public partial class App : Application
         }
 
         TempManager.CleanUp();
-
-        // BetterGI 先于游戏退出时，写回启动游戏前临时关闭的 Windows 自动 HDR
-        try
-        {
-            WindowsAutoHdrRegistryHelper.Restore();
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine(ex);
-        }
 
         await _host.Services.GetRequiredService<InferenceRuntimeService>().StopAsync();
         await _host.Services.GetRequiredService<OnnxRuntimeInstaller>().StopAsync();
