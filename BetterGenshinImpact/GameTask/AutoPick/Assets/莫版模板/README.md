@@ -11,8 +11,10 @@
 
 ## 生成与打包
 
-1. `python generate_templates.py`
-2. `python pack_to_bin.py`
+1. `python generate_templates.py`（默认**增量合并**模式：仅处理 `原图/sorted-final` 中新增或更新的原图并合并进 `templates.json`，保留已有模板）
+2. `python pack_to_bin.py`（打包前会校验 PNG 存在性与 140×26 尺寸）
+
+> 若本地放有全套原图需要全量重建，请运行 `python generate_templates.py --rebuild`。
 
 ## 入库规则
 
