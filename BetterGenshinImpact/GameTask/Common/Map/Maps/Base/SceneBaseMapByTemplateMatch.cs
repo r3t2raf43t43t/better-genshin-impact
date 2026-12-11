@@ -111,7 +111,7 @@ public abstract class SceneBaseMapByTemplateMatch : SceneBaseMap
         using (mask)
         {
             GlobalMatch(miniMap, mask, ref result);
-            return UpdateResult(result, 2);
+            return UpdateResult(result, 2, out _);
         }
     }
 
@@ -134,7 +134,7 @@ public abstract class SceneBaseMapByTemplateMatch : SceneBaseMap
             return GetMiniMapPosition(colorMiniMapMat);
         }
         bool enableWeatherFallback = ConfigService.Config?.PathingConditionConfig.UseWeatherResilientMiniMapMatch ?? false;
-        return MatchLocalWithDiagnostics(colorMiniMapMat, new Point2f(prevX, prevY), rank, enableWeatherFallback, out layerScale).ImagePos;
+        return MatchLocalWithDiagnostics(colorMiniMapMat, new Point2f(prevX, prevY), rank, enableWeatherFallback, out _).ImagePos;
     }
 
     /// <summary>在同一锚点上执行快速路径和可选天气重试，并返回本次命中的比例。</summary>
