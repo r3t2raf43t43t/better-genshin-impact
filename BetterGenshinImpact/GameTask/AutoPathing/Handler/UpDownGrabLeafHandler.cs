@@ -17,10 +17,10 @@ namespace BetterGenshinImpact.GameTask.AutoPathing.Handler;
 /// </summary>
 public class UpDownGrabLeafHandler : IActionHandler
 {
-    private const int InitialVerticalMovement = 1000;
-    private const int MovementDirectionChangeInterval = 10;
-    private const int TotalCycles = 40;
-    private const int DelayBetweenCycles = 100;
+    private const int InitialVerticalMovement = 300;
+    private const int MovementDirectionChangeInterval = 20;
+    private const int TotalCycles = 80;
+    private const int DelayBetweenCycles = 300;
     private const int ConsecutiveDetectionsRequired = 2;
     private const int DetectionDelayMs = 150;
     
@@ -60,6 +60,7 @@ public class UpDownGrabLeafHandler : IActionHandler
             {
                 consecutiveDetections = 0;
                 InputHub.Foreground.Mouse.MoveMouseBy(0, verticalMovement);
+                // 等待游戏完成转向和画面刷新后再进行下一次识别。
                 await Delay(DelayBetweenCycles, ct);
                 remainingCycles--;
             }

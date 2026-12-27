@@ -1451,17 +1451,6 @@ public class TpTask
                 Logger.LogWarning("{Reason:l}，{Action:l}", e.Message, _tpConfig.MapZoomEnabled ? "调整缩放后重试" : "重新定位");
                 continue;
             }
-            catch (TeleportPanelNotOpenedException)
-            {
-                // 同一视野内点击后未出现面板，重试只会重复点击同一位置。
-                TrySaveTeleportFailureScreenshot("传送面板未打开");
-
-                // 抛出异常按下 ESC 退出大地图，避免影响后续路径追踪任务
-                InputHub.Foreground.Keyboard.KeyPress(User32.VK.VK_ESCAPE);
-                await Delay(300, ct);
-                
-                throw;
-            }
             catch (TpPointNotActivate e)
             {
                 // 未激活点位的详情面板会遮挡后续地图操作，重试前先关闭。
