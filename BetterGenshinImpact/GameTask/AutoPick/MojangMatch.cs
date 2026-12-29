@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -40,7 +41,11 @@ public sealed class MojangMatch
     private const int VoteMinV = 166;
 
     /// <summary>NCC 匹配度下限（读配置）</summary>
-    private static double MinScore => TaskContext.Instance().Config.AutoPickConfig.MojangMatchThreshold;
+    private static double MinScore => EffectiveThreshold(TaskContext.Instance().Config.AutoPickConfig.MojangMatchThreshold);
+
+    // 文本框或旧配置可能传入 0、负数或非有限值。无效时不让任何分数过线，也不覆写用户原值。
+    internal static double EffectiveThreshold(double threshold)
+        => threshold is > 0 and <= 1 ? threshold : double.PositiveInfinity;
 
     /// <summary>满背包自动黑名单：OCR 文本与最近交互背包名匹配度的下限，低于则视为未匹配。</summary>
     private const double BagFullMinMatchRatio = 0.5;
@@ -91,7 +96,35 @@ public sealed class MojangMatch
         ("白", 255, 255, 255),
     ];
 
-    private static readonly double[][] RefLabs = Refs.Select(r => RgbToLab(r.R, r.G, r.B)).ToArray();
+    private static readonly double[] LinearRgb = Enumerable.Range(0, 256).Select(i => Linearize(i)).ToArray();
+    private static readonly (double L, double A, double B)[] RefLabs = Refs.Select(r => RgbToLab(r.R, r.G, r.B)).ToArray();
+
+    // 先估算字数，再左右交替尝试相邻字数。顺序影响同分时的选择和提前结束。
+    private static readonly int[][] LengthOrders = [[2, 3, 4, 5], [3, 2, 4, 5], [4, 3, 5, 2], [5, 4, 3, 2]];
+
+    // 仅同步匹配和复检复用固定尺寸数组。借出时清空槽位，同线程重入也不会改写外层的灰度和积分图。
+    private sealed class MatchBuffers : IDisposable
+    {
+        [ThreadStatic] private static MatchBuffers? _idle;
+
+        public readonly byte[] Gray = new byte[RegionWidth * RegionHeight];
+        public readonly long[] Sum = new long[(RegionWidth + 1) * (RegionHeight + 1)];
+        public readonly long[] Squares = new long[(RegionWidth + 1) * (RegionHeight + 1)];
+
+        public static MatchBuffers? Rent(int width, int height)
+        {
+            if (width != RegionWidth || height != RegionHeight)
+            {
+                return null;
+            }
+
+            var buffers = _idle ?? new MatchBuffers();
+            _idle = null;
+            return buffers;
+        }
+
+        public void Dispose() => _idle = this;
+    }
 
     /// <summary>「（左书名号）字形模板：化种匣种子文字行首标记，从 140×28 种子截图 x4~12 截取（9×23）。</summary>
     private static readonly MojangTemplate SeedMarkerTemplate = BuildSeedMarkerTemplate();
@@ -119,12 +152,17 @@ public sealed class MojangMatch
     private readonly Dictionary<string, MojangTemplate> _templatesByName = [];
 
     /// <summary>种子模式截断模板缓存：宽模板（&gt; <see cref="MaxSeedWidth"/>）首次进入种子模式时截断并缓存。</summary>
-    private readonly Dictionary<MojangTemplate, MojangTemplate> _seedTruncated = [];
+    private readonly ConcurrentDictionary<MojangTemplate, MojangTemplate> _seedTruncated = new();
 
-    private readonly ILogger _logger = App.GetLogger<MojangMatch>();
+    private readonly ILogger _logger;
 
-    private MojangMatch()
+    private MojangMatch() : this(App.GetLogger<MojangMatch>())
     {
+    }
+
+    internal MojangMatch(ILogger<MojangMatch> logger)
+    {
+        _logger = logger;
     }
 
     /// <summary>
@@ -146,6 +184,9 @@ public sealed class MojangMatch
     /// 匹配度低于 <see cref="BagFullMinMatchRatio"/> 时视为未匹配，返回空。
     /// </summary>
     public IReadOnlyList<string> FindInteractNamesForBagFull(string text, IReadOnlyList<AutoPickRecordStore.PickRecord> recent)
+        => FindInteractNamesForBagFull(text, recent, 0);
+
+    internal IReadOnlyList<string> FindInteractNamesForBagFull(string text, IReadOnlyList<AutoPickRecordStore.PickRecord> recent, int consumed)
     {
         if (string.IsNullOrWhiteSpace(text) || recent.Count == 0)
         {
@@ -158,30 +199,68 @@ public sealed class MojangMatch
             return [];
         }
 
-        // 满背包提示显示的是背包名，OCR 可能有噪音：在最近交互记录（背包名）中取匹配度最高者
+        // 满包会写入全局名单。短名必须完整命中，长名仍允许 OCR 噪音，最高分有歧义时不写入。
         var bestBagName = string.Empty;
         var bestInteractName = string.Empty;
         var bestRatio = 0.0;
-        foreach (var r in recent)
+        var ambiguous = false;
+        for (var i = 0; i < recent.Count; i++)
         {
+            var r = recent[i];
             var bagName = KeepChinese(r.Name);
-            if (bagName.Length == 0)
+            if (bagName.Length < 2)
             {
                 continue;
             }
 
-            var ratio = MatchRatio(bagName, pureText);
+            // 脚本已取走的旧记录只能凭完整名字补回，不能靠几个相同的字压过之后的新记录。
+            var ratio = pureText.Contains(bagName, StringComparison.Ordinal)
+                ? 1.0
+                : i < consumed || bagName.Length == 2 ? 0.0 : MatchRatio(bagName, pureText);
             if (ratio > bestRatio + 1e-9)
             {
                 bestRatio = ratio;
                 bestBagName = r.Name;
                 bestInteractName = r.InteractName;
+                ambiguous = false;
+            }
+            else if (Math.Abs(ratio - bestRatio) <= 1e-9 && r.Name != bestBagName)
+            {
+                ambiguous = true;
             }
         }
 
-        if (bestRatio < BagFullMinMatchRatio)
+        if (ambiguous || bestRatio < BagFullMinMatchRatio)
         {
             return [];
+        }
+
+        // 只有确有满包提示且已有候选时才核对其他已知背包名。相似前缀不能单独决定全局黑名单。
+        var selected = KeepChinese(bestBagName);
+        if (bestRatio < 1 && !MatchesWithOneOcrError(selected, pureText)) return [];
+        // 「史莱姆清液」可能是「史莱姆凝液」错一字。近期出现的长名能解释提示时，不写入短名。
+        if (bestRatio == 1 && recent.Count > 1)
+        {
+            foreach (var record in recent)
+            {
+                var other = KeepChinese(record.Name);
+                if (other.Length == selected.Length + 1 && MatchesWithOneOcrError(other, pureText)) return [];
+            }
+        }
+        foreach (var template in _templatesByName.Values)
+        {
+            var known = KeepChinese(string.IsNullOrEmpty(template.ItemName) ? template.Name : template.ItemName);
+            if (known.Length < 2 || known == selected) continue;
+            if (pureText.Contains(known, StringComparison.Ordinal)
+                && (bestRatio < 1 || !selected.Contains(known, StringComparison.Ordinal)))
+            {
+                return [];
+            }
+
+            // 完整名字只排查能解释更多文字的长名。若只见过「铁块」，不能仅因库里有「白铁块」就拒绝它。
+            if (bestRatio == 1 && (known.Length <= selected.Length
+                || known.Length == selected.Length + 1 && known.Contains(selected, StringComparison.Ordinal))) continue;
+            if (MatchesWithOneOcrError(known, pureText)) return [];
         }
 
         // 背包名与交互名可能不一致（如 背包名"螃蟹" 对应 交互名"黄金蟹/将军蟹/…"）：
@@ -221,7 +300,24 @@ public sealed class MojangMatch
             return string.Empty;
         }
 
+        if (s.AsSpan().IndexOfAnyExceptInRange('\u4e00', '\u9fff') < 0) return s;
         return new string(s.Where(c => c >= '\u4e00' && c <= '\u9fff').ToArray());
+    }
+
+    // 提示可带前后缀。在首个不相同的位置分别试一次漏字、错字，其余部分须全部相同。
+    internal static bool MatchesWithOneOcrError(ReadOnlySpan<char> name, ReadOnlySpan<char> text)
+    {
+        if (name.Length < 3) return false;
+        for (var i = 0; i <= text.Length - name.Length + 1; i++)
+        {
+            var window = text[i..];
+            var prefix = name.CommonPrefixLength(window);
+            if (prefix >= name.Length - 1) return true;
+            var rest = name[(prefix + 1)..];
+            if (window[prefix..].StartsWith(rest) || window[(prefix + 1)..].StartsWith(rest)) return true;
+        }
+
+        return false;
     }
 
     /// <summary>子串匹配比例：part 在 text 中滑动，取任意窗口内最长连续匹配字符数 / part 长度。</summary>
@@ -371,11 +467,9 @@ public sealed class MojangMatch
     /// </summary>
     public int GetColorIndex(Mat srcBgr)
     {
-        using var bgr = srcBgr.Channels() == 4
-            ? srcBgr.CvtColor(ColorConversionCodes.BGRA2BGR)
-            : srcBgr.Clone();
-        var (_, colorIndex, _, _, _) = ToGray(bgr);
-        return colorIndex;
+        using var converted = srcBgr.Channels() == 4 ? srcBgr.CvtColor(ColorConversionCodes.BGRA2BGR) : null;
+        using var pixels = new Mat<Vec3b>(converted ?? srcBgr);
+        return JudgeColor(pixels.GetIndexer(), pixels.Width, pixels.Height).ColorIndex;
     }
 
     /// <summary>
@@ -457,48 +551,33 @@ public sealed class MojangMatch
     {
         var rect = GetTextRegion(fKeyRegion, scale);
 
-        if (rect.X < 0 || rect.Y < 0 || rect.X + rect.Width > srcMat.Width || rect.Y + rect.Height > srcMat.Height)
+        var minScore = MinScore;
+        if (double.IsPositiveInfinity(minScore) || rect.X < 0 || rect.Y < 0
+            || rect.X + rect.Width > srcMat.Width || rect.Y + rect.Height > srcMat.Height)
         {
             ClearUnknownRois();
             return null;
         }
 
         using var roiMat = new Mat(srcMat, rect);
-        using var bgrMat = roiMat.Channels() == 4
-            ? roiMat.CvtColor(ColorConversionCodes.BGRA2BGR)
-            : roiMat.Clone();
-        var (gray, colorIndex, judgeMs, grayMs, maxX) = ToGray(bgrMat);
+        using var converted = roiMat.Channels() == 4 ? roiMat.CvtColor(ColorConversionCodes.BGRA2BGR) : null;
+        var bgrMat = converted ?? roiMat;
+        var width = rect.Width;
+        var height = rect.Height;
+        using var buffers = MatchBuffers.Rent(width, height);
+        var (gray, colorIndex, judgeMs, grayMs, maxX) = ToGray(bgrMat, buffers?.Gray);
         var colorName = Refs[colorIndex].Name;
 
         // 用 V>=65% 像素的最大 x 估算字数
         var estLen = maxX <= 65 ? 2 : maxX <= 94 ? 3 : maxX <= 122 ? 4 : 5;
 
-        // 按 x, x-1, x+1, x-2, x+2 ... 顺序生成待匹配的字数列表
-        var lens = new List<int> { estLen };
-        var left = estLen - 1;
-        var right = estLen + 1;
-        while (left >= 2 || right <= 5)
-        {
-            if (left >= 2)
-            {
-                lens.Add(left);
-            }
-
-            if (right <= 5)
-            {
-                lens.Add(right);
-            }
-
-            left--;
-            right++;
-        }
-
-        var (sumI, sumI2) = BuildIntegral(gray, bgrMat.Width, bgrMat.Height);
+        var lens = LengthOrders[estLen - 2];
+        var (sumI, sumI2) = BuildIntegral(gray, width, height, buffers);
 
         // 种子模式：检测行首「（化种匣下白色物品种子样式）
-        var isSeed = IsSeedMarker(gray, sumI, sumI2, bgrMat.Width, bgrMat.Height);
+        var isSeed = IsSeedMarker(gray, sumI, sumI2, width, height);
 
-        var nccSw = Stopwatch.StartNew();
+        var nccStart = Stopwatch.GetTimestamp();
         MojangTemplate? best = null;
         var bestScore = -1.0;
         var bestDx = 0;
@@ -519,7 +598,7 @@ public sealed class MojangMatch
                 var lenBestScore = -1.0;
                 foreach (var t in list)
                 {
-                    var (score, dx, dy) = NccMax(gray, sumI, sumI2, bgrMat.Width, bgrMat.Height, t);
+                    var (score, dx, dy) = NccMax(gray, sumI, sumI2, width, height, t);
                     matchedCount++;
                     if (score > lenBestScore)
                     {
@@ -535,7 +614,7 @@ public sealed class MojangMatch
                     }
                 }
 
-                if (lenBestScore > MinScore)
+                if (lenBestScore > minScore)
                 {
                     break;
                 }
@@ -556,7 +635,7 @@ public sealed class MojangMatch
                 foreach (var t in list)
                 {
                     var st = GetSeedTemplate(t);
-                    var (score, dx, dy) = NccSeed(gray, sumI, sumI2, bgrMat.Width, bgrMat.Height, st);
+                    var (score, dx, dy) = NccSeed(gray, sumI, sumI2, width, height, st);
                     matchedCount++;
                     if (score > lenBestScore)
                     {
@@ -572,7 +651,7 @@ public sealed class MojangMatch
                     }
                 }
 
-                if (lenBestScore > MinScore)
+                if (lenBestScore > minScore)
                 {
                     break;
                 }
@@ -582,7 +661,7 @@ public sealed class MojangMatch
         if (isSeed)
         {
             MatchSeed();
-            if (bestScore < MinScore)
+            if (bestScore < minScore)
             {
                 MatchNormal(); // 种子模式未达标时回退正常匹配，避免「误判导致正常物品漏识别
             }
@@ -592,16 +671,16 @@ public sealed class MojangMatch
             MatchNormal();
         }
 
-        nccSw.Stop();
+        var nccMs = Stopwatch.GetElapsedTime(nccStart).TotalMilliseconds;
 
-        if (best is null || bestScore < MinScore)
+        if (best is null || bestScore < minScore)
         {
             if (TaskContext.Instance().Config.AutoPickConfig.TestModeEnabled
                 || TaskContext.Instance().Config.AutoPickConfig.PickLogLevel >= 2)
             {
                 _logger.LogInformation(
                     "莫版测试未识别到：颜色={Color} 估算字数={EstLen} 种子模式={IsSeed} 最高分={BestScore:F3} 判定={JudgeMs:F2}ms 灰度={GrayMs:F2}ms NCC={NccMs:F2}ms 模板={TemplateCount}",
-                    colorName, estLen, isSeed, best is null ? 0 : bestScore, judgeMs, grayMs, nccSw.Elapsed.TotalMilliseconds, matchedCount);
+                    colorName, estLen, isSeed, best is null ? 0 : bestScore, judgeMs, grayMs, nccMs, matchedCount);
             }
 
             // 识别为未知：缓存本帧截图区域（140×26，与模板素材规格一致）供自动截图复用，只保留最近 N 张（N=配置稳定次数，至少 1）
@@ -624,64 +703,45 @@ public sealed class MojangMatch
 
         var templateRect = new Rect(rect.X + bestDx, rect.Y + bestDy, best.Width, best.Height);
         return new MojangMatchResult(best.Name, best.ItemName, bestScore, rect, templateRect,
-            judgeMs, grayMs, nccSw.Elapsed.TotalMilliseconds, matchedCount, colorIndex);
+            judgeMs, grayMs, nccMs, matchedCount, colorIndex);
     }
 
     /// <summary>
-    /// 二次确认：仅对指定物品模板做复检，不重新判定颜色、不遍历全量模板。
+    /// 二次确认：对已有确认帧使用和首帧相同的识别规则，并核实胜出的交互名与颜色。
     /// </summary>
     /// <param name="srcMat">重新截图的捕获区域源图（BGR）</param>
     /// <param name="fKeyRegion">重新检测到的 F 键区域</param>
     /// <param name="scale">分辨率缩放系数</param>
     /// <param name="name">第一次匹配到的模板名（交互名）</param>
     /// <param name="colorIndex">第一次判定的颜色索引</param>
-    /// <returns>匹配度是否达标</returns>
+    /// <returns>确认帧是否仍然选中同一物品</returns>
     public bool ConfirmMatch(Mat srcMat, Region fKeyRegion, double scale, string name, int colorIndex)
+        => ConfirmRow(srcMat, fKeyRegion, scale, name, colorIndex).HasValue;
+
+    internal MojangMatchResult? ConfirmRow(Mat srcMat, Region fKeyRegion, double scale, string name, int colorIndex)
     {
-        var rect = GetTextRegion(fKeyRegion, scale);
-
-        if (rect.X < 0 || rect.Y < 0 || rect.X + rect.Width > srcMat.Width || rect.Y + rect.Height > srcMat.Height)
-        {
-            return false;
-        }
-
-        if (!_templatesByName.TryGetValue(name, out var template))
-        {
-            return false;
-        }
-
-        using var roiMat = new Mat(srcMat, rect);
-        using var bgrMat = roiMat.Channels() == 4
-            ? roiMat.CvtColor(ColorConversionCodes.BGRA2BGR)
-            : roiMat.Clone();
-        var gray = ToGrayByColor(bgrMat, colorIndex);
-        var (sumI, sumI2) = BuildIntegral(gray, bgrMat.Width, bgrMat.Height);
-
-        // 种子模式二次确认：与首次识别一致，检测「后按偏移扫描
-        if (IsSeedMarker(gray, sumI, sumI2, bgrMat.Width, bgrMat.Height))
-        {
-            var st = GetSeedTemplate(template);
-            var (score, _, _) = NccSeed(gray, sumI, sumI2, bgrMat.Width, bgrMat.Height, st);
-            return score >= MinScore;
-        }
-
-        var (normalScore, _, _) = NccMax(gray, sumI, sumI2, bgrMat.Width, bgrMat.Height, template);
-        return normalScore >= MinScore;
+        // 只检查首帧同名模板会漏掉同名异色的另一张模板，也可能放过分数达标但已经换行的相似物品。
+        var current = Match(srcMat, fKeyRegion, scale, cacheUnknownRoi: false);
+        return SameTarget(current, name, colorIndex, MinScore) ? current : null;
     }
+
+    // 复检独立保留正向达标条件。NaN 和任意分数比较时，小于和大于等于都会返回 false。
+    internal static bool SameTarget(MojangMatchResult? current, string name, int colorIndex, double threshold)
+        => threshold is > 0 and <= 1 && current is { } row && row.Score >= threshold
+            && row.Name == name && row.ColorIndex == colorIndex;
 
     /// <summary>
     /// 使用指定颜色做灰度化（不重新判定颜色）。
     /// </summary>
-    private static byte[] ToGrayByColor(Mat bgrMat, int colorIndex)
+    private static byte[] ToGrayByColor(Mat bgrMat, int colorIndex, byte[]? destination = null)
     {
-        var w = bgrMat.Width;
-        var h = bgrMat.Height;
-        var n = w * h;
+        using var pixels = new Mat<Vec3b>(bgrMat);
+        return ConvertToGray(pixels.GetIndexer(), pixels.Width, pixels.Height, colorIndex, destination);
+    }
 
-        using var mat3 = new Mat<Vec3b>(bgrMat);
-        var indexer = mat3.GetIndexer();
-
-        var gray = new byte[n];
+    private static byte[] ConvertToGray(MatIndexer<Vec3b> indexer, int w, int h, int colorIndex, byte[]? destination)
+    {
+        var gray = destination ?? new byte[w * h];
         var refLab = RefLabs[colorIndex];
         for (var y = 0; y < h; y++)
         {
@@ -699,7 +759,7 @@ public sealed class MojangMatch
                     continue;
                 }
 
-                var lab = RgbToLab(r, g, b);
+                var lab = LinearRgbToLab(LinearRgb[r], LinearRgb[g], LinearRgb[b]);
                 var dE = LabDist(lab, refLab);
                 gray[rowOffset + x] = (byte)(Math.Clamp(1.0 - dE / T, 0.0, 1.0) * 255.0);
             }
@@ -711,72 +771,94 @@ public sealed class MojangMatch
     /// <summary>
     /// 颜色判定 + 灰度化。与预处理脚本（autopick_preprocess.py）保持完全一致。
     /// </summary>
-    private static (byte[] Gray, int ColorIndex, double JudgeMs, double GrayMs, int MaxX) ToGray(Mat bgrMat)
+    private static (byte[] Gray, int ColorIndex, double JudgeMs, double GrayMs, int MaxX) ToGray(Mat bgrMat, byte[]? destination = null)
     {
-        var w = bgrMat.Width;
-        var h = bgrMat.Height;
-        var n = w * h;
+        var start = Stopwatch.GetTimestamp();
+        // 用强类型索引器按实际行距读 ROI，两次遍历共用一个 Mat 头，避免通用索引器的逐像素分配。
+        using var pixels = new Mat<Vec3b>(bgrMat);
+        var indexer = pixels.GetIndexer();
+        var w = pixels.Width;
+        var h = pixels.Height;
+        var (colorIndex, maxX, count) = JudgeColor(indexer, w, h);
+        var judgeMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        if (count == 0)
+        {
+            var empty = destination ?? new byte[w * h];
+            if (destination != null)
+            {
+                Array.Clear(empty);
+            }
+            return (empty, 0, judgeMs, 0, 0);
+        }
 
-        using var mat3 = new Mat<Vec3b>(bgrMat);
-        var indexer = mat3.GetIndexer();
+        start = Stopwatch.GetTimestamp();
+        var gray = ConvertToGray(indexer, w, h, colorIndex, destination);
+        return (gray, colorIndex, judgeMs, Stopwatch.GetElapsedTime(start).TotalMilliseconds, maxX);
+    }
 
-        var b = new byte[n];
-        var g = new byte[n];
-        var r = new byte[n];
-
-        // 1. 颜色判定：V>=65% 中亮度前 30% 像素的平均色 -> 最近参考色
-        var judgeSw = Stopwatch.StartNew();
-        var brightV = new List<int>(n);
+    private static (int ColorIndex, int MaxX, int Count) JudgeColor(MatIndexer<Vec3b> indexer, int w, int h)
+    {
+        // V 只有 166..255 共 90 种亮度。按桶累计原始 RGB 和，避免复制三个通道、排序、再次筛选像素。
+        Span<(int Count, long R, long G, long B)> bins = stackalloc (int, long, long, long)[256 - VoteMinV];
+        bins.Clear();
+        var count = 0;
         var maxX = 0;
         for (var y = 0; y < h; y++)
         {
-            var rowOffset = y * w;
             for (var x = 0; x < w; x++)
             {
                 var px = indexer[y, x];
-                var i = rowOffset + x;
-                b[i] = px.Item0;
-                g[i] = px.Item1;
-                r[i] = px.Item2;
-                var v = Max3(b[i], g[i], r[i]);
-                if (v >= VoteMinV)
+                var v = Max3(px.Item0, px.Item1, px.Item2);
+                if (v < VoteMinV)
                 {
-                    brightV.Add(v);
-                    if (x > maxX)
-                    {
-                        maxX = x;
-                    }
+                    continue;
                 }
+
+                ref var bin = ref bins[v - VoteMinV];
+                bin.Count++;
+                bin.R += px.Item2;
+                bin.G += px.Item1;
+                bin.B += px.Item0;
+                count++;
+                maxX = Math.Max(maxX, x);
             }
         }
 
-        byte[] gray = new byte[n];
-        if (brightV.Count == 0)
+        if (count == 0)
         {
-            judgeSw.Stop();
-            return (gray, 0, judgeSw.Elapsed.TotalMilliseconds, 0, 0);
+            return (0, 0, 0);
         }
 
-        brightV.Sort();
-        var idx = 0.7 * (brightV.Count - 1);
+        // 保留原 70% 分位的线性插值。同一亮度必须整桶保留，不能直接截取固定数量的像素。
+        var idx = 0.7 * (count - 1);
         var lower = (int)Math.Floor(idx);
         var upper = (int)Math.Ceiling(idx);
-        var thr = lower == upper
-            ? brightV[lower]
-            : brightV[lower] + (idx - lower) * (brightV[upper] - brightV[lower]);
+        var seen = 0;
+        var lo = -1;
+        var hi = -1;
+        for (var i = 0; i < bins.Length; i++)
+        {
+            seen += bins[i].Count;
+            if (lo < 0 && seen > lower)
+            {
+                lo = i + VoteMinV;
+            }
+            if (seen > upper)
+            {
+                hi = i + VoteMinV;
+                break;
+            }
+        }
 
+        var threshold = lo + (idx - lower) * (hi - lo);
         double sumR = 0, sumG = 0, sumB = 0;
         var cnt = 0;
-        for (var i = 0; i < n; i++)
+        for (var i = bins.Length - 1; i + VoteMinV >= threshold; i--)
         {
-            var v = Max3(b[i], g[i], r[i]);
-            if (v >= thr)
-            {
-                sumR += r[i];
-                sumG += g[i];
-                sumB += b[i];
-                cnt++;
-            }
+            sumR += bins[i].R;
+            sumG += bins[i].G;
+            sumB += bins[i].B;
+            cnt += bins[i].Count;
         }
 
         var coreLab = RgbToLab(sumR / cnt, sumG / cnt, sumB / cnt);
@@ -791,28 +873,7 @@ public sealed class MojangMatch
                 colorIndex = i;
             }
         }
-        judgeSw.Stop();
-
-        // 2. 灰度化：向主颜色的匹配度
-        var graySw = Stopwatch.StartNew();
-        var refLab = RefLabs[colorIndex];
-        for (var i = 0; i < n; i++)
-        {
-            var v = Max3(b[i], g[i], r[i]);
-            if (v < VoteMinV)
-            {
-                gray[i] = 0;
-                continue;
-            }
-
-            var lab = RgbToLab(r[i], g[i], b[i]);
-            var dE = LabDist(lab, refLab);
-            var match = Math.Clamp(1.0 - dE / T, 0.0, 1.0) * 255.0;
-            gray[i] = (byte)match;
-        }
-        graySw.Stop();
-
-        return (gray, colorIndex, judgeSw.Elapsed.TotalMilliseconds, graySw.Elapsed.TotalMilliseconds, maxX);
+        return (colorIndex, maxX, count);
     }
 
     /// <summary>在截图灰度图上滑动模板（仅 y 方向，x 方向固定对齐），返回最大 NCC 及其位置。</summary>
@@ -828,6 +889,31 @@ public sealed class MojangMatch
         // x 方向固定对齐（截图与模板 x 相同），仅 y 方向上下滑动
         var best = -1.0;
         var bestDy = 0;
+        if (imgW == RegionWidth && imgH == RegionHeight && t.Height == ScreenshotHeight)
+        {
+            // 140×28 中的 26 行模板只有三个纵向位置。一次读取非零点，同时累加三组整数点积。
+            // 单组最大 140×26×255² < int.MaxValue。仍按原次序算分，平分时保留靠上位置。
+            Span<int> dots = stackalloc int[3] { 0, 0, 0 };
+            foreach (var point in t.NonZero)
+            {
+                var offset = point.Offset;
+                dots[0] += img[offset] * point.Gray;
+                dots[1] += img[offset + RegionWidth] * point.Gray;
+                dots[2] += img[offset + 2 * RegionWidth] * point.Gray;
+            }
+
+            for (var dy = 0; dy < dots.Length; dy++)
+            {
+                var score = NccScore(sumI, sumI2, imgW, t, 0, dy, dots[dy]);
+                if (score > best)
+                {
+                    best = score;
+                    bestDy = dy;
+                }
+            }
+            return (best, 0, bestDy);
+        }
+
         for (var dy = 0; dy < dyMax; dy++)
         {
             var s = NccAt(img, sumI, sumI2, imgW, t, 0, dy);
@@ -844,15 +930,21 @@ public sealed class MojangMatch
     /// <summary>在 (dx, dy) 位置计算模板与截图窗口的归一化互相关（NCC）。窗口和/平方和由积分图 O(1) 查询。</summary>
     private static double NccAt(byte[] img, long[] sumI, long[] sumI2, int imgW, MojangTemplate t, int dx, int dy)
     {
+        double sumIT = 0;
+        var origin = dy * imgW + dx;
+        foreach (var point in t.NonZero)
+        {
+            sumIT += img[origin + point.GetOffset(imgW)] * point.Gray;
+        }
+
+        return NccScore(sumI, sumI2, imgW, t, dx, dy, sumIT);
+    }
+
+    private static double NccScore(long[] sumI, long[] sumI2, int imgW, MojangTemplate t, int dx, int dy, double sumIT)
+    {
         var n = t.Width * t.Height;
         var sI = (double)WindowSum(sumI, imgW, dx, dy, t.Width, t.Height);
         var sI2 = (double)WindowSum(sumI2, imgW, dx, dy, t.Width, t.Height);
-
-        double sumIT = 0;
-        foreach (var (y, x, tg) in t.NonZero)
-        {
-            sumIT += img[(dy + y) * imgW + dx + x] * tg;
-        }
 
         var meanI = sI / n;
         var numerator = sumIT - n * meanI * t.MeanT;
@@ -871,20 +963,8 @@ public sealed class MojangMatch
     /// </summary>
     private static bool IsSeedMarker(byte[] gray, long[] sumI, long[] sumI2, int w, int h)
     {
-        var best = -1.0;
-        for (var dy = 0; dy <= h - SeedMarkerTemplate.Height; dy++)
-        {
-            for (var dx = SeedMarkerDxMin; dx <= SeedMarkerDxMax; dx++)
-            {
-                var s = NccAt(gray, sumI, sumI2, w, SeedMarkerTemplate, dx, dy);
-                if (s > best)
-                {
-                    best = s;
-                }
-            }
-        }
-
-        if (best < SeedMarkerMinScore)
+        // 「 两侧为空是必要条件。普通物品行首已有文字时可省去标记模板的滑动匹配。
+        if (w < 18 || h < SeedMarkerTemplate.Height)
         {
             return false;
         }
@@ -910,7 +990,18 @@ public sealed class MojangMatch
             }
         }
 
-        return true;
+        for (var dy = 0; dy <= h - SeedMarkerTemplate.Height; dy++)
+        {
+            for (var dx = SeedMarkerDxMin; dx <= SeedMarkerDxMax; dx++)
+            {
+                if (NccAt(gray, sumI, sumI2, w, SeedMarkerTemplate, dx, dy) >= SeedMarkerMinScore)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -958,13 +1049,7 @@ public sealed class MojangMatch
             return t;
         }
 
-        if (!_seedTruncated.TryGetValue(t, out var cut))
-        {
-            cut = BuildTruncated(t, MaxSeedWidth);
-            _seedTruncated[t] = cut;
-        }
-
-        return cut;
+        return _seedTruncated.GetOrAdd(t, static template => BuildTruncated(template, MaxSeedWidth));
     }
 
     /// <summary>将模板截断到指定宽度（保留左侧 maxWidth 列）并重算统计量与非零列表。</summary>
@@ -1054,22 +1139,25 @@ public sealed class MojangMatch
     }
 
     /// <summary>构建灰度图的求和积分图与平方和积分图（尺寸 (h+1)x(w+1)）。</summary>
-    private static (long[] SumI, long[] SumI2) BuildIntegral(byte[] img, int w, int h)
+    private static (long[] SumI, long[] SumI2) BuildIntegral(byte[] img, int w, int h, MatchBuffers? buffers = null)
     {
         var stride = w + 1;
-        var sumI = new long[(h + 1) * stride];
-        var sumI2 = new long[(h + 1) * stride];
+        // 固定尺寸复用时，首行和首列始终为零，其余元素每次都覆盖。
+        var sumI = buffers?.Sum ?? new long[(h + 1) * stride];
+        var sumI2 = buffers?.Squares ?? new long[(h + 1) * stride];
         for (var y = 0; y < h; y++)
         {
             var rowOffset = y * w;
             var cur = y * stride;
             var next = (y + 1) * stride;
+            long sum = 0, squares = 0;
             for (var x = 0; x < w; x++)
             {
                 var v = img[rowOffset + x];
-                var v2 = v * v;
-                sumI[next + x + 1] = v + sumI[cur + x + 1] + sumI[next + x] - sumI[cur + x];
-                sumI2[next + x + 1] = v2 + sumI2[cur + x + 1] + sumI2[next + x] - sumI2[cur + x];
+                sum += v;
+                squares += v * v;
+                sumI[next + x + 1] = sum + sumI[cur + x + 1];
+                sumI2[next + x + 1] = squares + sumI2[cur + x + 1];
             }
         }
 
@@ -1087,13 +1175,18 @@ public sealed class MojangMatch
         return d - b - c + a;
     }
 
-    private static double[] RgbToLab(double r, double g, double b)
+    private static double Linearize(double channel)
     {
-        double R = r / 255.0, G = g / 255.0, B = b / 255.0;
-        var linR = R <= 0.04045 ? R / 12.92 : Math.Pow((R + 0.055) / 1.055, 2.4);
-        var linG = G <= 0.04045 ? G / 12.92 : Math.Pow((G + 0.055) / 1.055, 2.4);
-        var linB = B <= 0.04045 ? B / 12.92 : Math.Pow((B + 0.055) / 1.055, 2.4);
+        var v = channel / 255.0;
+        return v <= 0.04045 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4);
+    }
 
+    // 平均色可能含小数，只给原始字节通道查表。
+    private static (double L, double A, double B) RgbToLab(double r, double g, double b)
+        => LinearRgbToLab(Linearize(r), Linearize(g), Linearize(b));
+
+    private static (double L, double A, double B) LinearRgbToLab(double linR, double linG, double linB)
+    {
         var x = 0.4124564 * linR + 0.3575761 * linG + 0.1804375 * linB;
         var y = 0.2126729 * linR + 0.7151522 * linG + 0.0721750 * linB;
         var z = 0.0193339 * linR + 0.1191920 * linG + 0.9503041 * linB;
@@ -1106,7 +1199,7 @@ public sealed class MojangMatch
         var L = 116.0 * fy - 16.0;
         var a = 500.0 * (fx - fy);
         var bb = 200.0 * (fy - fz);
-        return [L, a, bb];
+        return (L, a, bb);
     }
 
     private static double LabF(double t)
@@ -1115,11 +1208,11 @@ public sealed class MojangMatch
         return t > d * d * d ? Math.Cbrt(t) : t / (3.0 * d * d) + 4.0 / 29.0;
     }
 
-    private static double LabDist(double[] a, double[] b)
+    private static double LabDist((double L, double A, double B) a, (double L, double A, double B) b)
     {
-        var dL = a[0] - b[0];
-        var da = a[1] - b[1];
-        var db = a[2] - b[2];
+        var dL = a.L - b.L;
+        var da = a.A - b.A;
+        var db = a.B - b.B;
         return Math.Sqrt(dL * dL + da * da + db * db);
     }
 
@@ -1402,10 +1495,19 @@ public sealed class MojangMatch
         return new CroppedTemplate(cropped, effW, meanT, sumT2 - cropped.Length * meanT * meanT, BuildNonZero(cropped, effW, height));
     }
 
-    /// <summary>构建模板非零像素列表 (Y, X, 灰度)，跳过共同为 0 的区域。</summary>
-    private static (int Y, int X, byte Gray)[] BuildNonZero(byte[] gray, int width, int height)
+    // 预先按常用的 140 像素行宽计算偏移。其他尺寸的截图按所在行修正，仍支持任意宽度。
+    private readonly struct TemplatePixel(int y, int x, byte gray)
     {
-        var list = new List<(int, int, byte)>(gray.Length / 2);
+        private readonly int _row = y;
+        public readonly int Offset = y * RegionWidth + x;
+        public readonly byte Gray = gray;
+        public int GetOffset(int width) => Offset + _row * (width - RegionWidth);
+    }
+
+    /// <summary>构建模板非零像素列表，跳过共同为 0 的区域。</summary>
+    private static TemplatePixel[] BuildNonZero(byte[] gray, int width, int height)
+    {
+        var list = new List<TemplatePixel>(gray.Length / 2);
         for (var y = 0; y < height; y++)
         {
             var row = y * width;
@@ -1414,7 +1516,7 @@ public sealed class MojangMatch
                 var v = gray[row + x];
                 if (v > 0)
                 {
-                    list.Add((y, x, v));
+                    list.Add(new TemplatePixel(y, x, v));
                 }
             }
         }
@@ -1422,7 +1524,7 @@ public sealed class MojangMatch
         return list.ToArray();
     }
 
-    private sealed record CroppedTemplate(byte[] Gray, int Width, double MeanT, double VarT, (int Y, int X, byte Gray)[] NonZero);
+    private sealed record CroppedTemplate(byte[] Gray, int Width, double MeanT, double VarT, TemplatePixel[] NonZero);
 
     private static void AddTemplate(MojangMatch matcher, MojangTemplate template)
     {
@@ -1458,7 +1560,7 @@ public sealed class MojangMatch
         public int Len { get; init; }
         public double MeanT { get; init; }
         public double VarT { get; init; }
-        public required (int Y, int X, byte Gray)[] NonZero { get; init; }
+        public required TemplatePixel[] NonZero { get; init; }
     }
 
     private sealed class TemplateEntry
