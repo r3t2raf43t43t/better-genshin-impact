@@ -55,8 +55,9 @@ public class GeminiLearningTests
     [InlineData(3, 3)]
     [InlineData(4, 4)]
     [InlineData(5, 5)]
-    [InlineData(6, 1)]
-    public void LearningLevelsKeepSavedIndicesAfterAddingPersistent(int stored, int expected)
+    [InlineData(6, 6)]
+    [InlineData(7, 1)]
+    public void LearningLevelsKeepSavedIndicesAfterAddingLevels(int stored, int expected)
     {
         var options = ConfigService.JsonOptions;
         var saved = JsonSerializer.Serialize(new { learningLevel = stored }, options);
@@ -68,6 +69,113 @@ public class GeminiLearningTests
         Assert.Equal(GeminiLearning.ForLevel(expected), GeminiLearning.ForLevel(stored));
         restored.Reset();
         Assert.Equal(1, restored.LearningLevel);
+    }
+
+    [Fact]
+    public void OffKeepsExistingLearningWithoutPublishingOrAcceleratingPolling()
+    {
+        var tp = new TpConfig();
+        var cfg = tp.Gemini;
+        cfg.LearningLevel = GeminiLearning.OffLevel;
+        var saved = new GeminiLearningState
+        {
+            CompletionCount = 12,
+            CompletionMs = 2400,
+            CompletionDeviationMs = 200,
+            CrossCompletionCount = 8,
+            CrossCompletionMs = 3600,
+            CrossCompletionDeviationMs = 250,
+            DragCount = 20,
+            DragErrorPx = 60,
+            ShortWheelRecoveryMs = 80,
+            ShortWheelDeviationMs = 30,
+            ShortWheelSkipped = 2,
+            LongWheelRecoveryMs = 240,
+            LongWheelDeviationMs = 90,
+            LongWheelSkipped = 1,
+            DragStepInterval = new() { Multiplier = 1, Level = 5, IntervalMs = 4, Clean = 3, Passed = 1, Setbacks = 1 }
+        };
+        cfg.Learning = saved;
+        cfg.Geometry = new GeminiGeometry { WheelStep = .12 };
+        cfg.CostLocalLocateMs = 69;
+        var settings = new GeminiTeleportSettings(tp);
+        Assert.False(settings.LearningEnabled);
+        Assert.Equal(0, settings.Policy.Alpha);
+        Assert.Equal(200, settings.Policy.PollMs);
+        var delays = settings.CreateDelayProfile();
+        var calibration = new TeleportCostCalibration();
+        calibration.BeginAttempt(delays, settings);
+        calibration.CrossMap = false;
+        calibration.RecordCompletion(2800);
+        calibration.RecordSwitch(AreaSwitchKind.TeyvatSameMap, 265, 200);
+        calibration.RecordSlider(300, true, 2);
+        calibration.RecordWheel(134, 4);
+        calibration.RecordDrag(270, 70, 80, 10);
+        calibration.RecordSecondary(615);
+        calibration.RecordLocalLocate(65);
+        calibration.RecordPredictionError(30);
+        calibration.RecordGeometry(g => g.WithWheelStep(.2));
+        calibration.BeginWheelRecovery(5, 400);
+        calibration.Publish(cfg, settings.ResetVersion);
+
+        Assert.Equal(saved, cfg.Learning);
+        Assert.Equal(69, cfg.CostLocalLocateMs);
+        Assert.Equal(GeminiTeleportConfig.DefaultCostZoomWheelBaseMs, cfg.CostZoomWheelBaseMs);
+        Assert.Equal(.12, cfg.Geometry.WheelStep, 8);
+        Assert.Equal(200, calibration.PollCompletion(2400, 20));
+
+        var abort = new TeleportCostCalibration();
+        abort.BeginAttempt(delays, settings);
+        abort.BeginWheelRecovery(5, 400);
+        abort.AbortAttempt(cfg, settings.ResetVersion);
+        Assert.Equal(saved, cfg.Learning);
+
+        cfg.LearningLevel = 1;
+        Assert.True(new GeminiTeleportSettings(tp).LearningEnabled);
+        Assert.Equal(saved, cfg.Learning);
+    }
+
+    [Theory]
+    [InlineData(0, .025, .025, .025)]
+    [InlineData(1, .05, .05, .05)]
+    [InlineData(2, .07, .07, .05)]
+    [InlineData(3, .09, .07, .05)]
+    [InlineData(4, .12, .07, .05)]
+    [InlineData(5, .18, .07, .05)]
+    public void RiskLimitsApplyToPublishedCostsWithoutChangingInputs(int level, double locate, double wheel, double route)
+    {
+        var tp = new TpConfig();
+        var cfg = tp.Gemini;
+        cfg.LearningLevel = level;
+        cfg.Learning = new() { DragCount = 100, DragErrorPx = 60 };
+        var s = new GeminiTeleportSettings(tp);
+        // 这组历史样本是在原 1 倍、步间 5 ms 的基准下记录的。
+        var d = GeminiDelayProfile.Default;
+        var c = new TeleportCostCalibration();
+        c.BeginAttempt(d, s);
+        c.RecordSwitch(AreaSwitchKind.TeyvatSameMap, 265, 200); // 265 + 535
+        c.RecordSlider(300, true, 2);
+        c.RecordWheel(134, 4); // 134 - 44
+        c.RecordDrag(270, 70, 80, 10); // 固定 300，距离单价 10
+        c.RecordSecondary(615);
+        c.RecordLocalLocate(65);
+        c.RecordPredictionError(30);
+        c.BeginWheelRecovery(5, 400);
+        c.Publish(cfg, s.ResetVersion);
+
+        Assert.Equal(780 + 20 * route, cfg.CostSwitchAreaMs, 8);
+        Assert.Equal(280 + 20 * route, cfg.CostZoomSliderBaseMs, 8);
+        Assert.Equal(80 + 10 * wheel, cfg.CostZoomWheelBaseMs, 8);
+        Assert.Equal(290 + 10 * route, cfg.CostDragFixedMs, 8);
+        Assert.Equal(8.5 + 1.5 * route, cfg.CostDragMsPer100Px, 8);
+        Assert.Equal(595 + 20 * route, cfg.CostSecondarySelectMs, 8);
+        Assert.Equal(55 + 10 * locate, cfg.CostLocalLocateMs, 8);
+        Assert.Equal(60 - 30 * route, cfg.Learning.DragErrorPx, 8);
+        Assert.Equal(20, cfg.Learning.LongWheelRecoveryMs);
+        Assert.Equal(5, d.DragStepIntervalMs);
+        Assert.Equal(10, d.WheelNotchIntervalMs);
+        Assert.Equal(20, d.ClickHoldMs);
+        Assert.Equal(1.1, s.WheelZoomMaxDelta);
     }
 
     [Fact]
@@ -130,8 +238,8 @@ public class GeminiLearningTests
         Assert.Equal(56.8, next.CostLocalLocateMs, 8);
         Assert.Equal(2299, next.Learning.CompletionMs, 8);
         Assert.Equal(21, next.Learning.CompletionCount);
-        Assert.Equal(46.24, next.Learning.DragErrorPx, 8);
-        Assert.Equal(1.24, next.DragMargin, 8);
+        Assert.Equal(52 - 32d / 13, next.Learning.DragErrorPx, 8);
+        Assert.Equal(7 - 32d / 13, next.DragMargin, 8);
         Assert.Equal(20, next.Learning.LongWheelRecoveryMs, 8);
         c.BeginAttempt(next.CreateDelayProfile(), next);
         c.CrossMap = false;
@@ -251,6 +359,7 @@ public class GeminiLearningTests
         double sliderBaseMs)
     {
         var tp = new TpConfig();
+        tp.Gemini.InputIntervalMultiplier = 5;
         tp.Gemini.CostZoomSliderBaseMs = sliderBaseMs;
         var options = ConfigService.JsonOptions;
         var c = new TeleportCostCalibration();
@@ -314,7 +423,7 @@ public class GeminiLearningTests
         var c = new TeleportCostCalibration();
         c.BeginAttempt(costs.DelayProfile);
         await MapZoomExecutor.ExecuteZoomAsync(3, 4, .05, null, costs, false, c,
-            (_, _) => throw new InvalidOperationException(), _ => Task.FromResult(4d));
+            (_, _) => throw new InvalidOperationException(), (_, _) => Task.FromResult(4d));
         c.Publish(config, 0);
         Assert.Equal(0, config.Learning.LongWheelSkipped);
     }
@@ -355,14 +464,53 @@ public class GeminiLearningTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    public void OperationScaleControlsHajimiInputsWithoutChangingTheReferencePrices(int level)
+    {
+        var tp = new TpConfig { UseGeminiTeleport = true };
+        tp.Gemini.LearningLevel = level;
+        tp.Gemini.RecognitionDelayScale = 1.6;
+        var previous = new GeminiTeleportSettings(tp);
+        for (int ms = TpConfig.MinTeleportOperationDelayMilliseconds; ms <= TpConfig.MaxTeleportOperationDelayMilliseconds; ms++)
+        {
+            tp.Gemini.InputIntervalMultiplier = ms / 4d;
+            var s = new GeminiTeleportSettings(tp);
+            var d = s.CreateDelayProfile();
+            var expected = GeminiDelayProfile.Create(ms / 4d, 1.6);
+            Assert.Equal(ms / 20d, d.OperationDelayScale);
+            Assert.Equal(JsonSerializer.Serialize(expected), JsonSerializer.Serialize(d));
+            Assert.Same(d, s.Costs(d, 1, true).DelayProfile);
+
+            // 改倍率只改变实际输入与相应的报价，扣除本次实际执行的等待后仍应得到相同的基准成本。
+            var c = new TeleportCostCalibration();
+            c.BeginAttempt(d, s);
+            c.RecordWheel(80 + CostModelParams.WheelDelta(d) + CostModelParams.WheelStepsMs(d, 5), 5);
+            double movingMs = 10 * (d.DragStepIntervalMs + .95);
+            double beforeBrake = movingMs + 190 + 2 * (d.DragPreHoldMs - 25) + d.DragStep0HoldMs - 35;
+            c.RecordDrag(beforeBrake, movingMs, 60, 10);
+            c.Publish(tp.Gemini, s.ResetVersion);
+            Assert.Equal(80, tp.Gemini.CostZoomWheelBaseMs, 8);
+            Assert.Equal(290, tp.Gemini.CostDragFixedMs, 8);
+            Assert.Equal(8.5, tp.Gemini.CostDragMsPer100Px, 8);
+            Assert.Equal(20, tp.TeleportOperationDelayMilliseconds);
+        }
+        Assert.Equal(.2, previous.CreateDelayProfile().OperationDelayScale);
+    }
+
+    [Theory]
     [InlineData(14)]
     [InlineData(15)]
     [InlineData(16)]
     [InlineData(17)]
     [InlineData(18)]
-    public void LearningDoesNotCrossInputTimingBoundary(int interval)
+    public void CompletionLearningDoesNotChangeManualWheelTiming(int interval)
     {
-        var tp = new TpConfig { TeleportOperationDelayMilliseconds = interval * 2 };
+        var tp = new TpConfig { Gemini = new() { InputIntervalMultiplier = interval / 2d } };
         for (int level = 0; level <= 5; level++)
         {
             tp.Gemini.LearningLevel = level;
@@ -371,6 +519,7 @@ public class GeminiLearningTests
             for (int i = 0; i < 1500; i++) state = s.Policy.ObserveCompletion(state, 2300);
             tp.Gemini.Learning = state;
             Assert.Equal(interval, new GeminiTeleportSettings(tp).CreateDelayProfile().WheelNotchIntervalMs);
+            Assert.Equal(20, tp.TeleportOperationDelayMilliseconds);
             Assert.InRange(s.Policy.ObserveCompletion(state, 15000).CompletionMs, 2300, 2480);
         }
     }
@@ -384,7 +533,7 @@ public class GeminiLearningTests
     public void FirstOptionVerificationUsesActualDelayForLearningAndRanking(double operation, double recognition, double ms)
     {
         var tp = new TpConfig();
-        var delays = GeminiDelayProfile.Create(operation, recognition);
+        var delays = GeminiDelayProfile.Create(operation * 5, recognition);
         var c = new TeleportCostCalibration();
         c.BeginAttempt(delays);
         c.RecordSecondary(ms);
